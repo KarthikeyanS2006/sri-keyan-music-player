@@ -101,6 +101,40 @@ def search():
     except Exception as e:
         return jsonify({'error': str(e), 'results': []}), 500
 
+@app.route('/result')
+@app.route('/result/')
+def result():
+    """Alias for /search accepting ?query=..."""
+    query = request.args.get('query', '') or request.args.get('q', '')
+    if not query:
+        return jsonify({'results': []})
+    try:
+        api_url = f"https://www.jiosaavn.com/api.php?__call=search.getResultsByQuery&query={quote(query)}&p=1&n=20&_marker=0"
+        response = session.get(api_url, timeout=30)
+        data = response.json()
+        raw_items = data.get('results', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        results = []
+        for item in raw_items[:20]:
+            try:
+                results.append({
+                    'id': item.get('id', ''),
+                    'title': item.get('title', ''),
+                    'artist': item.get('singers', item.get('artist', '')),
+                    'album': item.get('album', ''),
+                    'album_url': item.get('album_url', ''),
+                    'image': item.get('image', '').replace('150x150', '500x500'),
+                    'duration': item.get('duration', ''),
+                    'url': item.get('url', ''),
+                    'perma_url': item.get('perma_url', ''),
+                    'year': item.get('year', ''),
+                    'language': item.get('language', ''),
+                })
+            except Exception:
+                continue
+        return jsonify({'results': results})
+    except Exception as e:
+        return jsonify({'error': str(e), 'results': []}), 500
+
 @app.route('/home')
 @app.route('/trending')
 def home_trending():

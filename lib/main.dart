@@ -729,11 +729,14 @@ class Song {
       imageUrl = 'https://c.saavncdn.com' + imageUrl;
     }
     
-    String language = 'Tamil';
     String title = toStringVal(json['song'] ?? json['title']);
     String album = toStringVal(json['album']);
     String combined = '$title $album'.toLowerCase();
-    if (combined.contains('hindi') || combined.contains('bollywood')) {
+    String rawLanguage = toStringVal(json['language']).trim();
+    String language;
+    if (rawLanguage.isNotEmpty) {
+      language = rawLanguage[0].toUpperCase() + rawLanguage.substring(1).toLowerCase();
+    } else if (combined.contains('hindi') || combined.contains('bollywood')) {
       language = 'Hindi';
     } else if (combined.contains('english') || combined.contains('hollywood')) {
       language = 'English';
@@ -794,6 +797,19 @@ class Song {
       acousticness: acousticness,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'title': title,
+    'artist': artist,
+    'album': album,
+    'image': imageUrl,
+    'media_url': audioUrl,
+    'duration': duration,
+    'perma_url': url,
+    'year': year,
+    'language': language,
+  };
 
   String get movieName {
     final match = RegExp(r'\([^)]*\)').firstMatch(title);
@@ -956,7 +972,7 @@ class UserTasteProfile {
         break;
       case InteractionType.notInterested:
         if (!notInterestedSongs.contains(interaction.songId)) notInterestedSongs.add(interaction.songId);
-        dislikedSongs.add(interaction.songId);
+        if (!dislikedSongs.contains(interaction.songId)) dislikedSongs.add(interaction.songId);
         artistScores[interaction.artist] = (artistScores[interaction.artist] ?? 0) - 10;
         break;
       case InteractionType.addToPlaylist:
@@ -1097,29 +1113,94 @@ class RecommendationEngine {
   UserTasteProfile tasteProfile = UserTasteProfile();
   List<SongInteraction> _interactionHistory = [];
   List<MusicPlaylist> _playlists = [];
+  List<Song> _cachedCatalog = [];
+  Map<String, String> _downloadedFiles = {};
+
+  List<Song> get cachedCatalog => List.unmodifiable(_cachedCatalog);
+  Map<String, String> get downloadedFiles => Map.unmodifiable(_downloadedFiles);
+  Set<String> get downloadedSongIds => _downloadedFiles.keys.toSet();
+
+  Future<File?> _getCacheFile() async {
+    if (kIsWeb) return null;
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      return File('${dir.path}/taste_profile.json');
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> init() async {
     await _loadFromStorage();
   }
 
   Future<void> _loadFromStorage() async {
-    final prefs = await SharedPreferences.getInstance();
-    final profileJson = prefs.getString('taste_profile');
-    if (profileJson != null) {
+    bool loadedFromFile = false;
+    final cacheFile = await _getCacheFile();
+    if (cacheFile != null && await cacheFile.exists()) {
       try {
-        tasteProfile = UserTasteProfile.fromJson(jsonDecode(profileJson));
+        final raw = await cacheFile.readAsString();
+        final data = jsonDecode(raw) as Map<String, dynamic>;
+        if (data['taste_profile'] is Map<String, dynamic>) {
+          tasteProfile = UserTasteProfile.fromJson(data['taste_profile'] as Map<String, dynamic>);
+        }
+        if (data['interaction_history'] is List) {
+          _interactionHistory = (data['interaction_history'] as List)
+              .map((e) => SongInteraction.fromJson(Map<String, dynamic>.from(e as Map)))
+              .toList();
+        }
+        if (data['cached_catalog'] is List) {
+          _cachedCatalog = (data['cached_catalog'] as List)
+              .map((e) => Song.fromJson(Map<String, dynamic>.from(e as Map)))
+              .toList();
+        }
+        if (data['downloaded_files'] is Map) {
+          _downloadedFiles = Map<String, String>.from(data['downloaded_files'] as Map);
+        }
+        loadedFromFile = true;
       } catch (e) {
-        tasteProfile = UserTasteProfile();
+        debugPrint('Error loading local recommendation cache file: $e');
       }
     }
 
-    final historyJson = prefs.getString('interaction_history');
-    if (historyJson != null) {
-      try {
-        final list = jsonDecode(historyJson) as List;
-        _interactionHistory = list.map((e) => SongInteraction.fromJson(e)).toList();
-      } catch (e) {
-        _interactionHistory = [];
+    final prefs = await SharedPreferences.getInstance();
+    if (!loadedFromFile) {
+      final profileJson = prefs.getString('taste_profile');
+      if (profileJson != null) {
+        try {
+          tasteProfile = UserTasteProfile.fromJson(jsonDecode(profileJson));
+        } catch (e) {
+          tasteProfile = UserTasteProfile();
+        }
+      }
+
+      final historyJson = prefs.getString('interaction_history');
+      if (historyJson != null) {
+        try {
+          final list = jsonDecode(historyJson) as List;
+          _interactionHistory = list.map((e) => SongInteraction.fromJson(e)).toList();
+        } catch (e) {
+          _interactionHistory = [];
+        }
+      }
+
+      final catalogJson = prefs.getString('cached_catalog');
+      if (catalogJson != null) {
+        try {
+          final list = jsonDecode(catalogJson) as List;
+          _cachedCatalog = list.map((e) => Song.fromJson(Map<String, dynamic>.from(e as Map))).toList();
+        } catch (e) {
+          _cachedCatalog = [];
+        }
+      }
+
+      final downloadedJson = prefs.getString('downloaded_files');
+      if (downloadedJson != null) {
+        try {
+          _downloadedFiles = Map<String, String>.from(jsonDecode(downloadedJson) as Map);
+        } catch (e) {
+          _downloadedFiles = {};
+        }
       }
     }
 
@@ -1200,10 +1281,47 @@ class RecommendationEngine {
   }
 
   Future<void> _saveToStorage() async {
+    final payload = {
+      'taste_profile': tasteProfile.toJson(),
+      'interaction_history': _interactionHistory.map((e) => e.toJson()).toList(),
+      'cached_catalog': _cachedCatalog.map((e) => e.toJson()).toList(),
+      'downloaded_files': _downloadedFiles,
+    };
+    final cacheFile = await _getCacheFile();
+    if (cacheFile != null) {
+      try {
+        await cacheFile.writeAsString(jsonEncode(payload));
+        return;
+      } catch (e) {
+        debugPrint('Error writing local recommendation cache file: $e');
+      }
+    }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('taste_profile', jsonEncode(tasteProfile.toJson()));
-    await prefs.setString('interaction_history', jsonEncode(_interactionHistory.map((e) => e.toJson()).toList()));
+    await prefs.setString('taste_profile', jsonEncode(payload['taste_profile']));
+    await prefs.setString('interaction_history', jsonEncode(payload['interaction_history']));
+    await prefs.setString('cached_catalog', jsonEncode(payload['cached_catalog']));
+    await prefs.setString('downloaded_files', jsonEncode(payload['downloaded_files']));
   }
+
+  Future<void> updateCachedCatalog(List<Song> songs) async {
+    final seen = <String>{};
+    final deduped = <Song>[];
+    for (final song in songs) {
+      if (song.id.isNotEmpty && seen.add(song.id)) {
+        deduped.add(song);
+      }
+    }
+    _cachedCatalog = deduped.length > 300 ? deduped.sublist(0, 300) : deduped;
+    await _saveToStorage();
+  }
+
+  Future<void> recordDownloadedFile(String songId, String filePath) async {
+    if (songId.isEmpty) return;
+    _downloadedFiles[songId] = filePath;
+    await _saveToStorage();
+  }
+
+  String? getDownloadedFilePath(String songId) => _downloadedFiles[songId];
 
   Future<void> _savePlaylists() async {
     final prefs = await SharedPreferences.getInstance();
@@ -1302,8 +1420,6 @@ class RecommendationEngine {
 
     score += (tasteProfile.totalInteractions.clamp(0, 200) / 10);
 
-    score += tasteProfile.averageSatisfaction * 10;
-
     final topSearches = tasteProfile.getTopSearches(5);
     final titleLower = song.title.toLowerCase();
     for (var search in topSearches) {
@@ -1318,9 +1434,6 @@ class RecommendationEngine {
         score += entry.value * 0.5;
       }
     }
-
-    final explorationBonus = (DateTime.now().millisecond % 20) - 10;
-    score += explorationBonus;
 
     if (song.imageUrl.isNotEmpty) score += 1;
 
@@ -1368,7 +1481,10 @@ class RecommendationEngine {
     final profileArtists = <String, int>{};
     final profileLanguages = <String, int>{};
     
-    for (var interaction in _interactionHistory.take(100)) {
+    final recentSlice = _interactionHistory.length > 100
+        ? _interactionHistory.sublist(_interactionHistory.length - 100)
+        : _interactionHistory;
+    for (var interaction in recentSlice) {
       final weight = interaction.type == InteractionType.like ? 3 :
                      interaction.type == InteractionType.rewatch ? 4 :
                      interaction.type == InteractionType.skip ? -1 :
@@ -1382,34 +1498,35 @@ class RecommendationEngine {
     final topLangNames = profileLanguages.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
     final topLangSet = topLangNames.take(5).map((e) => e.key).toSet();
 
-    final similar = songs.where((song) {
+    final similarScored = songs.where((song) {
       if (tasteProfile.isNotInterested(song.id)) return false;
       if (topArtistNames.contains(song.artist)) return true;
       if (topLangSet.contains(song.language) && song.energy > 0.3) return true;
       return false;
+    }).map((song) {
+      final score = calculateSongScore(song) +
+          (topArtistNames.contains(song.artist) ? 30 : 0) +
+          (topLangSet.contains(song.language) ? 15 : 0);
+      return MapEntry(song, score);
     }).toList();
     
-    similar.sort((a, b) {
-      final scoreA = calculateSongScore(a) + (topArtistNames.contains(a.artist) ? 30 : 0) + (topLangSet.contains(a.language) ? 15 : 0);
-      final scoreB = calculateSongScore(b) + (topArtistNames.contains(b.artist) ? 30 : 0) + (topLangSet.contains(b.language) ? 15 : 0);
-      return scoreB.compareTo(scoreA);
-    });
+    similarScored.sort((a, b) => b.value.compareTo(a.value));
     
-    return similar.take(25).toList();
+    return similarScored.take(25).map((e) => e.key).toList();
   }
 
   List<Song> getFansAlsoLiked(List<Song> songs) {
     final topArtists = tasteProfile.getTopArtists(3);
     final topLikedSongs = tasteProfile.likedSongs.take(10).toList();
     
-    final fansAlsoLike = songs.where((song) {
+    final fansAlsoLikeScored = songs.where((song) {
       if (tasteProfile.isNotInterested(song.id)) return false;
       if (topLikedSongs.contains(song.id)) return false;
       return topArtists.contains(song.artist);
-    }).toList();
+    }).map((song) => MapEntry(song, calculateSongScore(song))).toList();
     
-    fansAlsoLike.sort((a, b) => calculateSongScore(b).compareTo(calculateSongScore(a)));
-    return fansAlsoLike.take(25).toList();
+    fansAlsoLikeScored.sort((a, b) => b.value.compareTo(a.value));
+    return fansAlsoLikeScored.take(25).map((e) => e.key).toList();
   }
 
   List<Song> getDiscoverMix(List<Song> songs) {
@@ -1417,8 +1534,12 @@ class RecommendationEngine {
     final topArtists = tasteProfile.getTopArtists(5);
     final topLanguages = tasteProfile.getTopLanguages(3);
     
-    final scored = songs.where((s) => !tasteProfile.isNotInterested(s.id)).toList();
-    scored.sort((a, b) => calculateSongScore(b).compareTo(calculateSongScore(a)));
+    final scoredEntries = songs
+        .where((s) => !tasteProfile.isNotInterested(s.id))
+        .map((s) => MapEntry(s, calculateSongScore(s)))
+        .toList();
+    scoredEntries.sort((a, b) => b.value.compareTo(a.value));
+    final scored = scoredEntries.map((e) => e.key).toList();
     
     int added = 0;
     for (var song in scored) {
@@ -1519,7 +1640,9 @@ class RecommendationEngine {
       }
     }
 
-    final recentInteractions = _interactionHistory.take(50);
+    final recentInteractions = _interactionHistory.length > 50
+        ? _interactionHistory.sublist(_interactionHistory.length - 50)
+        : _interactionHistory;
     for (var interaction in recentInteractions) {
       if (interaction.artist.toLowerCase() == artistLower) {
         score += 3;
@@ -1535,8 +1658,8 @@ class RecommendationEngine {
     return score;
   }
 
-  Song getSmartNextSong(List<Song> allSongs, Song? currentSong, {bool wasSkipped = false}) {
-    if (allSongs.isEmpty) return currentSong ?? allSongs.first;
+  Song? getSmartNextSong(List<Song> allSongs, Song? currentSong, {bool wasSkipped = false}) {
+    if (allSongs.isEmpty) return currentSong;
     if (allSongs.length == 1) return allSongs.first;
 
     final timeContext = _getTimeContext();
@@ -1596,14 +1719,13 @@ class RecommendationEngine {
         }
       }
 
-      final jitter = (DateTime.now().millisecond % 8) - 4;
-      score += jitter;
-
       return MapEntry(song, score);
     }).toList();
 
+    if (scored.isEmpty) return currentSong ?? allSongs.first;
     scored.sort((a, b) => b.value.compareTo(a.value));
-    return scored.first.key;
+    final topPool = scored.take(5).toList()..shuffle();
+    return topPool.first.key;
   }
 
   void populatePlaylistsWithSongs(List<Song> allSongs) {
@@ -1878,9 +2000,11 @@ class RecommendationEngine {
   }
 
   List<Song> getSongsFromPlaylist(MusicPlaylist playlist, List<Song> allSongs) {
+    if (allSongs.isEmpty) return [];
+    final songMap = {for (final s in allSongs) s.id: s};
     return playlist.songIds
-        .map((id) => allSongs.firstWhere((s) => s.id == id, orElse: () => allSongs.first))
-        .where((s) => s.id != allSongs.first.id)
+        .map((id) => songMap[id])
+        .whereType<Song>()
         .toList();
   }
 
@@ -1949,6 +2073,10 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
   bool _sidebarExpanded = true;
   String? _downloadingSongId;
   final Set<String> _downloadedSongIds = {};
+  final Map<String, String> _downloadedFilePaths = {};
+  bool _autoplayFromSearch = false;
+  bool _isFetchingAutoplay = false;
+  bool _ambientMode = true;
   bool _likeAnimating = false;
   bool _shareAnimating = false;
   bool _showDownloadBanner = true;
@@ -1994,6 +2122,7 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     final languages = prefs.getStringList('languages') ?? [];
     final savedVolume = prefs.getDouble('default_volume');
     final savedCrossfade = prefs.getDouble('crossfade_duration');
+    final savedAmbient = prefs.getBool('ambient_mode');
     if (singers.isNotEmpty) {
       setState(() {
         _preferredSinger = singers.first;
@@ -2016,11 +2145,25 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     if (savedCrossfade != null) {
       setState(() => _crossfadeDuration = savedCrossfade);
     }
+    if (savedAmbient != null) {
+      setState(() => _ambientMode = savedAmbient);
+    }
     
     await RecommendationEngine.instance.init();
+    final cached = RecommendationEngine.instance.cachedCatalog;
     setState(() {
       _likedSongs.addAll(RecommendationEngine.instance.tasteProfile.likedSongs);
       _playlists = RecommendationEngine.instance.getPlaylists();
+      _downloadedSongIds.addAll(RecommendationEngine.instance.downloadedSongIds);
+      _downloadedFilePaths.addAll(RecommendationEngine.instance.downloadedFiles);
+      if (_songs.isEmpty && cached.isNotEmpty) {
+        _songs = List<Song>.from(cached);
+        _recommendedSongs = RecommendationEngine.instance.getRecommendedForYou(_songs);
+        _similarSongs = RecommendationEngine.instance.getSimilarToRecent(_songs);
+        _fansAlsoLiked = RecommendationEngine.instance.getFansAlsoLiked(_songs);
+        _discoverMix = RecommendationEngine.instance.getDiscoverMix(_songs);
+        _isLoading = false;
+      }
     });
   }
 
@@ -2086,7 +2229,7 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
         'tamil kuthu songs', 'hindi hit songs', 'english pop songs',
         'A.R. Rahman hits', 'Ilaiyaraaja classics', 'tamil sad songs',
         'tamil 90s songs', 'tamil love songs', 'tamil folk songs',
-        'anirudh ravichander', 'yuvan shankar raja', 'arrisil oru nizhalin',
+        'anirudh ravichander', 'yuvan shankar raja', 'harris jayaraj hits',
         'tamil workout songs', 'tamil party songs', 'lofi tamil',
         'tamil classical', 'deva hits',
       ];
@@ -2108,8 +2251,19 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
           }
         }
       }
+
+      // Preserve cached songs if fresh fetch was empty or partial
+      for (var cachedSong in RecommendationEngine.instance.cachedCatalog) {
+        if (!seenIds.contains(cachedSong.id) && cachedSong.audioUrl.isNotEmpty) {
+          seenIds.add(cachedSong.id);
+          allSongs.add(cachedSong);
+        }
+      }
       
       allSongs.shuffle();
+      if (allSongs.isNotEmpty) {
+        unawaited(RecommendationEngine.instance.updateCachedCatalog(allSongs));
+      }
       
       final recommended = RecommendationEngine.instance.getRecommendedForYou(allSongs);
       final similar = RecommendationEngine.instance.getSimilarToRecent(allSongs);
@@ -2294,9 +2448,42 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
       });
 
       final song = _songs[index];
+      bool played = false;
 
-      if (song.audioUrl.isNotEmpty) {
-        bool played = false;
+      if (!kIsWeb) {
+        final localPath = _downloadedFilePaths[song.id] ?? RecommendationEngine.instance.getDownloadedFilePath(song.id);
+        if (localPath != null && localPath.isNotEmpty) {
+          final localFile = File(localPath);
+          if (await localFile.exists()) {
+            try {
+              debugPrint('Playing offline file: $localPath');
+              await _audioPlayer.stop();
+              await _audioPlayer.setFilePath(localPath);
+              await _audioPlayer.play();
+              await _audioPlayer.setVolume(_volume);
+              if (requestId != _playRequestId) return;
+              played = true;
+              _audioHandler.setMediaItem(
+                id: song.id,
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                artUri: song.imageUrl,
+              );
+              WidgetHelper.updateWidget(
+                title: song.title,
+                artist: song.artist,
+                isPlaying: true,
+                imageUrl: song.imageUrl,
+              );
+            } catch (e) {
+              debugPrint('Offline file playback failed, falling back to stream: $e');
+            }
+          }
+        }
+      }
+
+      if (!played && song.audioUrl.isNotEmpty) {
         for (final playUrl in JioSaavnApi.getPlayableUrls(song.audioUrl)) {
           if (requestId != _playRequestId) return;
           try {
@@ -2338,7 +2525,7 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
             );
           }
         }
-      } else {
+      } else if (!played) {
         if (mounted && requestId == _playRequestId) setState(() => _isBuffering = false);
       }
     } catch (e) {
@@ -2507,15 +2694,23 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
               const SizedBox(height: 12),
               _buildOptionTile(Icons.play_arrow_rounded, 'Play', () {
                 Navigator.pop(context);
+                int targetIndex = index;
                 if (_isSearching) {
+                  final existingIdx = _songs.indexWhere((s) => s.id == song.id);
                   setState(() {
-                    _songs = List.from(_searchResults);
-                    _currentIndex = index;
+                    if (existingIdx >= 0) {
+                      targetIndex = existingIdx;
+                    } else {
+                      _songs.add(song);
+                      targetIndex = _songs.length - 1;
+                    }
+                    _currentIndex = targetIndex;
                     _isSearching = false;
                     _searchController.clear();
+                    _autoplayFromSearch = true;
                   });
                 }
-                _playSong(_isSearching ? _songs.indexOf(song) : index);
+                _playSong(targetIndex);
               }),
               _buildOptionTile(Icons.skip_next_rounded, 'Play Next', () {
                 Navigator.pop(context);
@@ -2756,24 +2951,42 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
       }
 
       final tempDir = await getTemporaryDirectory();
-      final fileName = '${song.artist.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')} - ${song.title.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')}.mp3';
-      final tempFile = File('${tempDir.path}/$fileName');
+      final safeName = '${song.artist.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')} - ${song.title.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')}.mp3';
+      final tempFile = File('${tempDir.path}/$safeName');
       await tempFile.writeAsBytes(response.bodyBytes);
+
+      // Persist an app-local copy so offline playback works across restarts
+      String offlinePath = tempFile.path;
+      try {
+        final docsDir = await getApplicationDocumentsDirectory();
+        final offlineDir = Directory('${docsDir.path}/offline_songs');
+        if (!await offlineDir.exists()) {
+          await offlineDir.create(recursive: true);
+        }
+        final offlineFile = File('${offlineDir.path}/${song.id}.mp3');
+        await offlineFile.writeAsBytes(response.bodyBytes);
+        offlinePath = offlineFile.path;
+      } catch (e) {
+        debugPrint('Could not save offline copy: $e');
+      }
 
       const channel = MethodChannel('com.srikeyan.music/downloads');
       await channel.invokeMethod<String>('saveToDownloads', {
         'filePath': tempFile.path,
-        'fileName': fileName,
+        'fileName': safeName,
       });
+
+      await RecommendationEngine.instance.recordDownloadedFile(song.id, offlinePath);
 
       if (mounted) {
         setState(() {
           _downloadedSongIds.add(song.id);
+          _downloadedFilePaths[song.id] = offlinePath;
           _downloadingSongId = null;
         });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Saved to Downloads/Keyan Music: $fileName'),
+            content: Text('Saved to Downloads/Keyan Music: $safeName'),
             duration: const Duration(seconds: 3),
           ),
         );
@@ -2806,6 +3019,42 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     ));
   }
 
+  Future<void> _fetchAutoplayCandidates(Song seedSong) async {
+    if (_isFetchingAutoplay) return;
+    _isFetchingAutoplay = true;
+    try {
+      final topArtist = RecommendationEngine.instance.tasteProfile.topArtist;
+      final queries = <String>{
+        if (seedSong.artist.isNotEmpty && seedSong.artist != 'Unknown Artist')
+          seedSong.artist.split(',').first.trim(),
+        if (seedSong.language.isNotEmpty) '${seedSong.language} hit songs',
+        if (topArtist.isNotEmpty) '$topArtist songs',
+      }.take(2);
+
+      final existingIds = _songs.map((s) => s.id).toSet();
+      final fetched = <Song>[];
+      for (final q in queries) {
+        final batch = await JioSaavnApi.search(q);
+        for (final song in batch) {
+          if (song.id.isNotEmpty && song.audioUrl.isNotEmpty && existingIds.add(song.id)) {
+            fetched.add(song);
+          }
+        }
+      }
+
+      if (fetched.isNotEmpty && mounted) {
+        setState(() {
+          _songs.addAll(fetched);
+        });
+        unawaited(RecommendationEngine.instance.updateCachedCatalog(_songs));
+      }
+    } catch (e) {
+      debugPrint('Autoplay fetch error: $e');
+    } finally {
+      _isFetchingAutoplay = false;
+    }
+  }
+
   Future<void> _playNext() async {
     HapticFeedback.lightImpact();
     if (_songs.isEmpty) return;
@@ -2835,6 +3084,29 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
       return;
     }
 
+    final currentSong = (_currentIndex >= 0 && _currentIndex < _songs.length)
+        ? _songs[_currentIndex]
+        : null;
+
+    if (currentSong != null && (_autoplayFromSearch || _currentIndex >= _songs.length - 2)) {
+      unawaited(_fetchAutoplayCandidates(currentSong));
+    }
+
+    if (_autoplayFromSearch) {
+      _autoplayFromSearch = false;
+      final smartNext = RecommendationEngine.instance.getSmartNextSong(
+        _songs,
+        currentSong,
+      );
+      if (smartNext != null) {
+        final smartIdx = _songs.indexWhere((s) => s.id == smartNext.id);
+        if (smartIdx >= 0) {
+          await _playSong(smartIdx);
+          return;
+        }
+      }
+    }
+
     final List<int> order = _shuffleEnabled && _shuffledIndices.isNotEmpty
         ? List<int>.from(_shuffledIndices)
         : List<int>.generate(_songs.length, (i) => i);
@@ -2845,13 +3117,34 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     if (currentPos >= 0 && currentPos < order.length - 1) {
       nextIndex = order[currentPos + 1];
     } else if (currentPos == order.length - 1 && _repeatMode == RepeatMode.all) {
-      nextIndex = order.first;
+      final smartNext = RecommendationEngine.instance.getSmartNextSong(
+        _songs,
+        currentSong,
+      );
+      final smartIdx = smartNext != null ? _songs.indexWhere((s) => s.id == smartNext.id) : -1;
+      nextIndex = smartIdx >= 0 ? smartIdx : order.first;
     } else if (currentPos >= 0) {
-      return;
+      final smartNext = RecommendationEngine.instance.getSmartNextSong(
+        _songs,
+        currentSong,
+      );
+      final smartIdx = smartNext != null ? _songs.indexWhere((s) => s.id == smartNext.id) : -1;
+      if (smartIdx >= 0 && smartIdx != _currentIndex) {
+        nextIndex = smartIdx;
+      } else {
+        return;
+      }
     } else {
       nextIndex = _currentIndex + 1;
       if (nextIndex >= _songs.length) {
-        if (_repeatMode == RepeatMode.all) {
+        final smartNext = RecommendationEngine.instance.getSmartNextSong(
+          _songs,
+          currentSong,
+        );
+        final smartIdx = smartNext != null ? _songs.indexWhere((s) => s.id == smartNext.id) : -1;
+        if (smartIdx >= 0) {
+          nextIndex = smartIdx;
+        } else if (_repeatMode == RepeatMode.all) {
           nextIndex = 0;
         } else {
           return;
@@ -4396,35 +4689,35 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
           if (likedSongsList.isNotEmpty) ...[
             _buildSectionHeader('Your Liked Songs', trailing: '${likedSongsList.length} songs'),
             const SizedBox(height: 8),
-            _buildHorizontalSongList(likedSongsList.take(20).toList()),
+            _buildHorizontalSongList(likedSongsList),
             const SizedBox(height: 24),
           ],
           
           if (_discoverMix.isNotEmpty) ...[
             _buildSectionHeader('Discover Mix', trailing: 'Updated Daily'),
             const SizedBox(height: 8),
-            _buildHorizontalSongList(_discoverMix.take(20).toList()),
+            _buildHorizontalSongList(_discoverMix),
             const SizedBox(height: 24),
           ],
           
           if (_fansAlsoLiked.isNotEmpty) ...[
             _buildSectionHeader('Fans Also Like', trailing: '${_fansAlsoLiked.length} songs'),
             const SizedBox(height: 8),
-            _buildHorizontalSongList(_fansAlsoLiked.take(20).toList()),
+            _buildHorizontalSongList(_fansAlsoLiked),
             const SizedBox(height: 24),
           ],
           
           if (_recommendedSongs.isNotEmpty) ...[
             _buildSectionHeader('Recommended for You', trailing: '${_recommendedSongs.length} songs'),
             const SizedBox(height: 8),
-            _buildHorizontalSongList(_recommendedSongs.take(20).toList()),
+            _buildHorizontalSongList(_recommendedSongs),
             const SizedBox(height: 24),
           ],
           
           if (_similarSongs.isNotEmpty && profile.totalInteractions > 3) ...[
             _buildSectionHeader('Because You Like ${profile.topArtist}'),
             const SizedBox(height: 8),
-            _buildHorizontalSongList(_similarSongs.take(20).toList()),
+            _buildHorizontalSongList(_similarSongs),
             const SizedBox(height: 24),
           ],
           
@@ -4728,20 +5021,126 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     );
   }
 
+  Widget _buildPlaylistThumbnail(MusicPlaylist playlist, int colorIdx) {
+    final icons = [Icons.playlist_play, Icons.auto_awesome, Icons.favorite, Icons.trending_up, Icons.music_note, Icons.library_music];
+    final colors = [Colors.purple, Colors.blue, Colors.red, Colors.orange, Colors.teal, Colors.indigo];
+    final fallbackColor = colors[colorIdx % colors.length];
+
+    final songsInPlaylist = RecommendationEngine.instance.getSongsFromPlaylist(playlist, _songs);
+    final artUrls = songsInPlaylist
+        .map((s) => s.imageUrl)
+        .where((url) => url.isNotEmpty)
+        .toSet()
+        .take(4)
+        .toList();
+
+    Widget fallbackWidget = Container(
+      height: 136,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            fallbackColor.withValues(alpha: 0.45),
+            fallbackColor.withValues(alpha: 0.15),
+          ],
+        ),
+      ),
+      child: Center(
+        child: Icon(
+          playlist.isAutoGenerated ? Icons.auto_awesome : icons[colorIdx % icons.length],
+          color: Colors.white.withValues(alpha: 0.7),
+          size: 40,
+        ),
+      ),
+    );
+
+    if (artUrls.isEmpty) {
+      return fallbackWidget;
+    }
+
+    if (artUrls.length >= 4) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: SizedBox(
+          height: 136,
+          width: 140,
+          child: Column(
+            children: [
+              Expanded(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Image.network(artUrls[0], fit: BoxFit.cover, cacheWidth: 200, errorBuilder: (_, __, ___) => Container(color: fallbackColor.withValues(alpha: 0.25))),
+                    ),
+                    Expanded(
+                      child: Image.network(artUrls[1], fit: BoxFit.cover, cacheWidth: 200, errorBuilder: (_, __, ___) => Container(color: fallbackColor.withValues(alpha: 0.25))),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Image.network(artUrls[2], fit: BoxFit.cover, cacheWidth: 200, errorBuilder: (_, __, ___) => Container(color: fallbackColor.withValues(alpha: 0.25))),
+                    ),
+                    Expanded(
+                      child: Image.network(artUrls[3], fit: BoxFit.cover, cacheWidth: 200, errorBuilder: (_, __, ___) => Container(color: fallbackColor.withValues(alpha: 0.25))),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: SizedBox(
+        height: 136,
+        width: 140,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Image.network(
+              artUrls.first,
+              fit: BoxFit.cover,
+              cacheWidth: 280,
+              errorBuilder: (_, __, ___) => fallbackWidget,
+            ),
+            Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Colors.black.withValues(alpha: 0.35),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildHorizontalPlaylistGrid(List<MusicPlaylist> playlists) {
     if (playlists.isEmpty) return const SizedBox.shrink();
-    final displayPlaylists = playlists.take(20).toList();
+    final displayPlaylists = playlists;
     return SizedBox(
-      height: 180,
+      height: 184,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 4),
         itemCount: displayPlaylists.length,
         itemBuilder: (context, index) {
           final playlist = displayPlaylists[index];
-          final icons = [Icons.playlist_play, Icons.auto_awesome, Icons.favorite, Icons.trending_up, Icons.music_note, Icons.library_music];
-          final colors = [Colors.purple, Colors.blue, Colors.red, Colors.orange, Colors.teal, Colors.indigo];
-          final colorIdx = index % colors.length;
           return GestureDetector(
             onTap: () => _showPlaylistDetail(playlist),
             child: Container(
@@ -4750,27 +5149,7 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    height: 136,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(8),
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          colors[colorIdx].withValues(alpha: 0.4),
-                          colors[colorIdx].withValues(alpha: 0.15),
-                        ],
-                      ),
-                    ),
-                    child: Center(
-                      child: Icon(
-                        playlist.isAutoGenerated ? Icons.auto_awesome : icons[colorIdx],
-                        color: Colors.white.withValues(alpha: 0.6),
-                        size: 40,
-                      ),
-                    ),
-                  ),
+                  _buildPlaylistThumbnail(playlist, index),
                   const SizedBox(height: 6),
                   Text(
                     playlist.name,
@@ -5086,15 +5465,23 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     
     return GestureDetector(
       onTap: () {
+        int targetIndex = index;
         setState(() {
           if (_isSearching) {
-            _songs = List.from(_searchResults);
+            final existingIdx = _songs.indexWhere((s) => s.id == song.id);
+            if (existingIdx >= 0) {
+              targetIndex = existingIdx;
+            } else {
+              _songs.add(song);
+              targetIndex = _songs.length - 1;
+            }
             _isSearching = false;
             _searchController.clear();
+            _autoplayFromSearch = true;
           }
-          _currentIndex = index;
+          _currentIndex = targetIndex;
         });
-        _playSong(index);
+        _playSong(targetIndex);
       },
       onLongPress: () {
         HapticFeedback.mediumImpact();
@@ -6401,6 +6788,13 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     );
   }
 
+  Future<void> _toggleAmbientMode() async {
+    HapticFeedback.lightImpact();
+    setState(() => _ambientMode = !_ambientMode);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('ambient_mode', _ambientMode);
+  }
+
   Widget _buildFullPlayer() {
     if (_songs.isEmpty) return const SizedBox.shrink();
     if (_currentIndex < 0 || _currentIndex >= _songs.length) return const SizedBox.shrink();
@@ -6418,8 +6812,52 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
             setState(() => _showFullPlayer = false);
           }
         },
-        child: SafeArea(
-          child: isCompact ? _buildCompactFullPlayer(song, isLiked, albumSize) : _buildStandardFullPlayer(song, isLiked, albumSize),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (_ambientMode && song.imageUrl.isNotEmpty) ...[
+              Positioned.fill(
+                child: Transform.scale(
+                  scale: 1.25,
+                  child: Image.network(
+                    song.imageUrl,
+                    fit: BoxFit.cover,
+                    cacheWidth: 160,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 48, sigmaY: 48),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: _isDark
+                            ? [
+                                Colors.black.withValues(alpha: 0.45),
+                                Colors.black.withValues(alpha: 0.72),
+                                background.withValues(alpha: 0.94),
+                              ]
+                            : [
+                                Colors.white.withValues(alpha: 0.45),
+                                Colors.white.withValues(alpha: 0.78),
+                                background.withValues(alpha: 0.95),
+                              ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            SafeArea(
+              child: isCompact
+                  ? _buildCompactFullPlayer(song, isLiked, albumSize)
+                  : _buildStandardFullPlayer(song, isLiked, albumSize),
+            ),
+          ],
         ),
       ),
     );
@@ -6485,9 +6923,23 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
                 'NOW PLAYING',
                 style: TextStyle(color: textSecondary, fontSize: 9, letterSpacing: 4, fontFamily: 'monospace'),
               ),
-              GestureDetector(
-                onTap: () => _shareSong(song),
-                child: Icon(Icons.share_outlined, color: textSecondary, size: 20),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: _ambientMode ? 'Disable Ambient Mode' : 'Enable Ambient Mode',
+                    icon: Icon(
+                      _ambientMode ? Icons.auto_awesome : Icons.auto_awesome_outlined,
+                      color: _ambientMode ? accent : textSecondary,
+                      size: 20,
+                    ),
+                    onPressed: _toggleAmbientMode,
+                  ),
+                  GestureDetector(
+                    onTap: () => _shareSong(song),
+                    child: Icon(Icons.share_outlined, color: textSecondary, size: 20),
+                  ),
+                ],
               ),
             ],
           ),
@@ -6547,10 +6999,20 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
       margin: const EdgeInsets.symmetric(horizontal: 40),
       decoration: BoxDecoration(
         color: surfaceLight,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
+        boxShadow: _ambientMode
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: _isDark ? 0.55 : 0.25),
+                  blurRadius: 32,
+                  spreadRadius: 2,
+                  offset: const Offset(0, 14),
+                ),
+              ]
+            : null,
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         child: song.imageUrl.isNotEmpty
             ? Image.network(song.imageUrl, fit: BoxFit.cover, cacheWidth: 560, errorBuilder: (_, __, ___) => Center(child: Icon(Icons.music_note, color: textSecondary.withValues(alpha: 0.3), size: 80)))
             : Center(child: Icon(Icons.music_note, color: textSecondary.withValues(alpha: 0.3), size: 80)),
@@ -6598,13 +7060,17 @@ class JioSaavnApi {
     ];
   }
 
-  static Future<List<Song>> _fetchSongs(String endpoint, {String? singer}) async {
+  static Future<List<Song>> _fetchSongs({
+    required String primaryEndpoint,
+    required String fallbackEndpoint,
+  }) async {
     final List<String> apiUrls = _useSelfHosted
         ? [_selfHostedUrl, _apiUrl]
         : [_apiUrl, _selfHostedUrl];
 
     for (var baseUrl in apiUrls) {
       try {
+        final endpoint = baseUrl == _selfHostedUrl ? fallbackEndpoint : primaryEndpoint;
         final uri = Uri.parse('$baseUrl/$endpoint');
         final response = await http.get(uri, headers: {'Accept': 'application/json'}).timeout(
           const Duration(seconds: 10),
@@ -6634,10 +7100,18 @@ class JioSaavnApi {
 
   static Future<List<Song>> getHome({String? singer}) async {
     final query = singer ?? 'tamil songs';
-    return _fetchSongs('result/?query=$query', singer: singer);
+    final encoded = Uri.encodeComponent(query);
+    return _fetchSongs(
+      primaryEndpoint: 'result/?query=$encoded',
+      fallbackEndpoint: 'home',
+    );
   }
 
   static Future<List<Song>> search(String query) async {
-    return _fetchSongs('result/?query=${Uri.encodeComponent(query)}');
+    final encoded = Uri.encodeComponent(query);
+    return _fetchSongs(
+      primaryEndpoint: 'result/?query=$encoded',
+      fallbackEndpoint: 'search?q=$encoded',
+    );
   }
 }

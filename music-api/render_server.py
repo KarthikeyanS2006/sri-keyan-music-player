@@ -93,6 +93,11 @@ async def search(q: str = ""):
     except Exception as e:
         return {"error": str(e)}
 
+@app.get("/result")
+@app.get("/result/")
+async def result(query: str = ""):
+    return await search(q=query)
+
 @app.get("/home")
 async def home():
     try:

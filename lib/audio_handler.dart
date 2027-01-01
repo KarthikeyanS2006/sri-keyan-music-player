@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 
 class AudioPlayerHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   AudioPlayer _player = AudioPlayer();
+  bool _ownsPlayer = true;
   StreamSubscription? _playbackSub;
 
   Future<void> Function()? onNext;
@@ -16,7 +17,12 @@ class AudioPlayerHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
   void attachPlayer(AudioPlayer audioPlayer) {
     _playbackSub?.cancel();
+    if (_ownsPlayer && _player != audioPlayer) {
+      final oldPlayer = _player;
+      unawaited(oldPlayer.dispose());
+    }
     _player = audioPlayer;
+    _ownsPlayer = false;
     _playbackSub = _player.playbackEventStream.listen((_) {
       _broadcastState();
     });
@@ -119,6 +125,8 @@ class AudioPlayerHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   }
 
   Future<void> dispose() async {
+    await _playbackSub?.cancel();
+    _playbackSub = null;
     await _player.dispose();
   }
 
