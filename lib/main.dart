@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:supabase/supabase.dart';
 import 'package:uuid/uuid.dart';
+import 'ambient_mode_screen.dart';
 import 'audio_handler.dart';
 import 'download_helper.dart';
 import 'widget_helper.dart';
@@ -718,21 +719,41 @@ class Song {
   });
 
   factory Song.fromJson(Map<String, dynamic> json) {
-    final mediaUrl = json['media_url'] ?? json['downloadUrl'] ?? json['media_preview_url'] ?? '';
+    final moreInfo = json['more_info'] is Map
+        ? Map<String, dynamic>.from(json['more_info'] as Map)
+        : const <String, dynamic>{};
+
+    String toStringVal(Object? v) => v == null ? '' : v.toString();
+    String unescape(String s) => s
+        .replaceAll('&amp;', '&')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#039;', "'")
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>');
+
+    String mediaUrl = toStringVal(
+      json['media_url'] ?? json['downloadUrl'] ?? json['media_preview_url'] ?? '',
+    );
+    if (mediaUrl.isNotEmpty &&
+        toStringVal(json['320kbps']).toLowerCase() == 'true' &&
+        mediaUrl.contains('_160.')) {
+      mediaUrl = mediaUrl.replaceFirst('_160.', '_320.');
+    }
+
     final image = json['image'] ?? json['thumbnail'] ?? json['albumArt'] ?? '';
     final songId = json['id'] ?? json['e_songid'] ?? json['videoId'] ?? '';
 
-    String toStringVal(Object? v) => v == null ? '' : v.toString();
-    
-    String imageUrl = image;
-    if (imageUrl.isNotEmpty && !imageUrl.startsWith('http')) {
-      imageUrl = 'https://c.saavncdn.com' + imageUrl;
+    String imageUrl = toStringVal(image);
+    if (imageUrl.startsWith('http://')) {
+      imageUrl = 'https://${imageUrl.substring(7)}';
+    } else if (imageUrl.isNotEmpty && !imageUrl.startsWith('http')) {
+      imageUrl = 'https://c.saavncdn.com$imageUrl';
     }
-    
-    String title = toStringVal(json['song'] ?? json['title']);
-    String album = toStringVal(json['album']);
+
+    String title = unescape(toStringVal(json['song'] ?? json['title']));
+    String album = unescape(toStringVal(json['album']));
     String combined = '$title $album'.toLowerCase();
-    String rawLanguage = toStringVal(json['language']).trim();
+    String rawLanguage = toStringVal(json['language'] ?? moreInfo['language']).trim();
     String language;
     if (rawLanguage.isNotEmpty) {
       language = rawLanguage[0].toUpperCase() + rawLanguage.substring(1).toLowerCase();
@@ -758,8 +779,14 @@ class Song {
     } else if (combined.contains('bgm') || combined.contains('theme')) {
       mood = SongMood.highEnergy;
     }
-    
-    String artist = toStringVal(json['primary_artists'] ?? json['singers'] ?? json['artist']);
+
+    String artist = unescape(toStringVal(
+      json['primary_artists'] ??
+          json['singers'] ??
+          json['artist'] ??
+          moreInfo['primary_artists'] ??
+          moreInfo['singers'],
+    ));
     if (artist.isEmpty) artist = 'Unknown Artist';
     if (artist.startsWith('{')) artist = 'Unknown Artist';
 
@@ -2077,6 +2104,7 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
   bool _autoplayFromSearch = false;
   bool _isFetchingAutoplay = false;
   bool _ambientMode = true;
+  final ValueNotifier<int> _songChangeNotifier = ValueNotifier<int>(0);
   bool _likeAnimating = false;
   bool _shareAnimating = false;
   bool _showDownloadBanner = true;
@@ -2447,7 +2475,18 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
         _position = Duration.zero;
       });
 
-      final song = _songs[index];
+      Song song = _songs[index];
+      _songChangeNotifier.value++;
+      if (song.audioUrl.isEmpty && song.id.isNotEmpty) {
+        final detail = await JioSaavnApi.getSongDetail(song.id);
+        if (requestId != _playRequestId) return;
+        if (detail != null && detail.audioUrl.isNotEmpty) {
+          song = detail;
+          if (mounted) {
+            setState(() => _songs[index] = song);
+          }
+        }
+      }
       bool played = false;
 
       if (!kIsWeb) {
@@ -3552,6 +3591,7 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     _searchController.dispose();
     _focusNode.dispose();
     _tabController.dispose();
+    _songChangeNotifier.dispose();
     super.dispose();
   }
 
@@ -6906,6 +6946,41 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
     );
   }
 
+  void _openAmbientMode() {
+    if (_songs.isEmpty || _currentIndex < 0 || _currentIndex >= _songs.length) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AmbientModeScreen(
+          getCurrentSong: () {
+            final safeIndex = (_currentIndex >= 0 && _currentIndex < _songs.length)
+                ? _currentIndex
+                : 0;
+            final s = _songs[safeIndex];
+            return AmbientSongInfo(
+              id: s.id,
+              title: s.title,
+              artist: s.artist,
+              album: s.album,
+              imageUrl: s.imageUrl,
+              durationSeconds: int.tryParse(s.duration) ?? 0,
+            );
+          },
+          positionStream: _audioPlayer.positionStream,
+          durationStream: _audioPlayer.durationStream,
+          playingStream: _audioPlayer.playingStream,
+          initialPosition: _position,
+          initialDuration: _duration,
+          initialPlaying: _isPlaying,
+          onPlayPause: _togglePlayPause,
+          onNext: _playNext,
+          onPrevious: _playPrevious,
+          onSeek: (pos) => _audioPlayer.seek(pos),
+          songChangeNotifier: _songChangeNotifier,
+        ),
+      ),
+    );
+  }
+
   Widget _buildStandardFullPlayer(Song song, bool isLiked, double albumSize) {
     return Column(
       children: [
@@ -6927,7 +7002,16 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
-                    tooltip: _ambientMode ? 'Disable Ambient Mode' : 'Enable Ambient Mode',
+                    tooltip: 'Ambient Lyrics Mode',
+                    icon: Icon(
+                      Icons.lyrics_outlined,
+                      color: textSecondary,
+                      size: 20,
+                    ),
+                    onPressed: _openAmbientMode,
+                  ),
+                  IconButton(
+                    tooltip: _ambientMode ? 'Disable Ambient Glow' : 'Enable Ambient Glow',
                     icon: Icon(
                       _ambientMode ? Icons.auto_awesome : Icons.auto_awesome_outlined,
                       color: _ambientMode ? accent : textSecondary,
@@ -7048,8 +7132,10 @@ class _MusicPlayerScreenState extends State<MusicPlayerScreen> with TickerProvid
 
 class JioSaavnApi {
   static const String _apiUrl = 'https://saavnapi-nine.vercel.app';
+  static const String _jioSaavnV2Url = 'https://jiosaavn-api.vercel.app';
   static const String _selfHostedUrl = 'https://sri-keyan-music-api.onrender.com';
   static bool _useSelfHosted = false;
+  static final Map<String, Song> _detailCache = {};
 
   static List<String> getPlayableUrls(String audioUrl) {
     if (audioUrl.isEmpty) return [audioUrl];
@@ -7060,17 +7146,65 @@ class JioSaavnApi {
     ];
   }
 
+  static Future<Song?> getSongDetail(String id) async {
+    if (id.isEmpty) return null;
+    if (_detailCache.containsKey(id)) return _detailCache[id];
+    try {
+      final uri = Uri.parse('$_jioSaavnV2Url/song?id=${Uri.encodeComponent(id)}');
+      final response = await http
+          .get(uri, headers: {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (data is Map) {
+          final song = Song.fromJson(Map<String, dynamic>.from(data));
+          if (song.id.isNotEmpty && song.audioUrl.isNotEmpty) {
+            _detailCache[id] = song;
+            return song;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('JioSaavnApi.getSongDetail($id) failed: $e');
+    }
+    return null;
+  }
+
+  static Future<String?> getLyrics(String id) async {
+    if (id.isEmpty) return null;
+    try {
+      final uri = Uri.parse('$_jioSaavnV2Url/lyrics?id=${Uri.encodeComponent(id)}');
+      final response = await http
+          .get(uri, headers: {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 6));
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (data is Map && data['lyrics'] != null) {
+          return data['lyrics'].toString();
+        }
+      }
+    } catch (e) {
+      debugPrint('JioSaavnApi.getLyrics($id) failed: $e');
+    }
+    return null;
+  }
+
   static Future<List<Song>> _fetchSongs({
     required String primaryEndpoint,
     required String fallbackEndpoint,
+    String? v2Endpoint,
   }) async {
     final List<String> apiUrls = _useSelfHosted
-        ? [_selfHostedUrl, _apiUrl]
-        : [_apiUrl, _selfHostedUrl];
+        ? [_selfHostedUrl, _apiUrl, _jioSaavnV2Url]
+        : [_apiUrl, _jioSaavnV2Url, _selfHostedUrl];
 
     for (var baseUrl in apiUrls) {
       try {
-        final endpoint = baseUrl == _selfHostedUrl ? fallbackEndpoint : primaryEndpoint;
+        final endpoint = baseUrl == _selfHostedUrl
+            ? fallbackEndpoint
+            : baseUrl == _jioSaavnV2Url
+                ? (v2Endpoint ?? primaryEndpoint)
+                : primaryEndpoint;
         final uri = Uri.parse('$baseUrl/$endpoint');
         final response = await http.get(uri, headers: {'Accept': 'application/json'}).timeout(
           const Duration(seconds: 10),
@@ -7087,7 +7221,10 @@ class JioSaavnApi {
           }
           if (songsJson.isNotEmpty) {
             _useSelfHosted = baseUrl == _selfHostedUrl;
-            return songsJson.map((json) => Song.fromJson(json)).toList();
+            return songsJson
+                .whereType<Map>()
+                .map((json) => Song.fromJson(Map<String, dynamic>.from(json)))
+                .toList();
           }
         }
       } catch (e) {
@@ -7103,6 +7240,7 @@ class JioSaavnApi {
     final encoded = Uri.encodeComponent(query);
     return _fetchSongs(
       primaryEndpoint: 'result/?query=$encoded',
+      v2Endpoint: 'search?query=$encoded',
       fallbackEndpoint: 'home',
     );
   }
@@ -7111,6 +7249,7 @@ class JioSaavnApi {
     final encoded = Uri.encodeComponent(query);
     return _fetchSongs(
       primaryEndpoint: 'result/?query=$encoded',
+      v2Endpoint: 'search?query=$encoded',
       fallbackEndpoint: 'search?q=$encoded',
     );
   }
